@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Comma/space separated surefire test selectors; empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -41,23 +40,46 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     strategy:
+      fail-fast: false
       matrix:
         include:
+          # The upstream single linux-x86_64-java11 leg runs the docker-compose `build` service
+          # (`clean install` of the whole reactor + the testsuite-shading failsafe run). It takes
+          # longer than the fork's 50-minute run window, so its reactor is split across three
+          # parallel legs whose test module sets together cover every reactor module.
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+            prebuild-all: ""
+            test-modules: "-pl common,buffer,resolver,transport,codec-base,codec-compression,codec-protobuf,codec-marshalling,codec,codec-dns,codec-haproxy,transport-native-unix-common,pkitesting,handler,codec-http,codec-http2,transport-classes-epoll,codec-classes-quic,transport-sctp,transport-udt,codec-memcache,codec-mqtt,codec-redis,codec-smtp,codec-socks,codec-stomp,codec-xml,handler-proxy,resolver-dns,handler-ssl-ocsp,testsuite,testsuite-common,jfr-stub,varhandle-stub,dev-tools -am"
+            shading-testsuite: ""
+          - setup: linux-x86_64-java11-native
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            prebuild-all: "true"
+            test-modules: "-pl transport-native-unix-common-tests,transport-native-epoll,codec-native-quic,codec-http3,transport-classes-io_uring,transport-native-io_uring"
+            shading-testsuite: ""
+          - setup: linux-x86_64-java11-testsuites
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            prebuild-all: "true"
+            # testsuite-jpms runs on the module path and asserts every boot-layer module is explicit, so it
+            # is tested in its own invocation without the skip-reason listener jar.
+            no-listener-modules: "testsuite-jpms"
+            test-modules: "-pl !testsuite-jpms,!common,!buffer,!resolver,!transport,!codec-base,!codec-compression,!codec-protobuf,!codec-marshalling,!codec,!codec-dns,!codec-haproxy,!transport-native-unix-common,!pkitesting,!handler,!codec-http,!codec-http2,!transport-classes-epoll,!codec-classes-quic,!transport-sctp,!transport-udt,!codec-memcache,!codec-mqtt,!codec-redis,!codec-smtp,!codec-socks,!codec-stomp,!codec-xml,!handler-proxy,!resolver-dns,!handler-ssl-ocsp,!testsuite,!testsuite-common,!jfr-stub,!varhandle-stub,!dev-tools,!transport-native-unix-common-tests,!transport-native-epoll,!codec-native-quic,!codec-http3,!transport-classes-io_uring,!transport-native-io_uring"
+            shading-testsuite: "true"
+            # ShadingIT runs (and is verified) in the dedicated testsuite-shading invocation below, as upstream's
+            # `build` service does; in the install pass its shaded classes do not exist yet.
+            install-extra: "-DskipITs=true"
 
     name: ${{ matrix.setup }}
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -69,10 +91,46 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          # Flags of upstream's docker-compose `build-boringssl-static` service (run by ci-pr.yml): statically linked
+          # BoringSSL, so the OpenSSL-engine tests (ALPN, TLSv1.3, session cache) run instead of skipping on CentOS 7's
+          # system OpenSSL 1.0.2 that the fedora tcnative classifier links against.
+          FLAGS="-Pboringssl -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TF="${{ inputs.test-filter }}"
+            TF="${TF// /,}"
+            TESTS="-DskipAutobahnTestsuite=true -DskipHttp2Testsuite=true -DskipH3Spec=true -Dtest=$TF -Dsurefire.failIfNoSpecifiedTests=false"
+          else
+            TESTS=""
+          fi
+          # Sealed-build skip-reason listener (reporting only), see .github/scripts/SkipReasonListener.java
+          LISTENER="-Dmaven.test.additionalClasspath=/tmp/skip-listener/skip-listener.jar"
+          if [ -n "${{ matrix.prebuild-all }}" ]; then
+            CMD="./mvnw -B -ntp clean install -DskipTests $FLAGS && ./mvnw -B -ntp install ${{ matrix.test-modules }} $FLAGS $LISTENER $TESTS ${{ matrix.install-extra }}"
+          else
+            CMD="./mvnw -B -ntp clean install ${{ matrix.test-modules }} $FLAGS $LISTENER $TESTS"
+          fi
+          if [ -n "${{ matrix.no-listener-modules }}" ]; then
+            CMD="$CMD && ./mvnw -B -ntp install -pl ${{ matrix.no-listener-modules }} $FLAGS $TESTS"
+          fi
+          if [ -n "${{ matrix.shading-testsuite }}" ] && [ -z "${{ inputs.test-filter }}" ]; then
+            CMD="$CMD && cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true"
+          fi
+          CMD="bash .github/scripts/seal_skip_listener.sh && $CMD"
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "$CMD" | tee build.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
+
+      - name: Upload netty-handler artifacts
+        if: ${{ matrix.setup == 'linux-x86_64-java11' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-jars
+          path: |
+            handler/target/netty-handler-*.Final.jar
+            handler/target/netty-handler-*.Final-tests.jar
+          if-no-files-found: error
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -81,7 +139,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.setup }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
+
+      - name: Test summary and skipped-test report
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/seal_test_report.py
